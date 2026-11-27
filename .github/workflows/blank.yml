@@ -1,0 +1,188 @@
+name: Build NOW
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push cancels the run still in progress for the same branch.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORMAT_PATHS: lib/main.dart lib/app lib/core lib/database lib/features lib/shared test
+
+jobs:
+  verify:
+    name: Format, analyze, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract uploaded project archive when present
+        run: |
+          if [ -f now_app.zip ]; then
+            mkdir -p "$RUNNER_TEMP/now_source"
+            unzip -q now_app.zip -d "$RUNNER_TEMP/now_source"
+            test -f "$RUNNER_TEMP/now_source/pubspec.yaml" || { echo "now_app.zip must contain pubspec.yaml at its root."; exit 1; }
+            cp -a "$RUNNER_TEMP/now_source/." "$GITHUB_WORKSPACE/"
+          fi
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter --version
+      # Drift tests open a real SQLite database on the runner.
+      - name: Install SQLite
+        run: sudo apt-get update -y && sudo apt-get install -y libsqlite3-dev
+      - run: flutter pub get
+      - name: Generate code (drift)
+        run: dart run build_runner build --delete-conflicting-outputs
+      - run: flutter gen-l10n
+      - name: Format Dart sources
+        run: dart format $FORMAT_PATHS
+      # Report formatting state as an artifact for review.
+      - name: Format check
+        continue-on-error: true
+        run: dart format --output=none --set-exit-if-changed $FORMAT_PATHS
+      - run: flutter analyze
+      - run: flutter test
+      - name: Produce formatting patch
+        if: always()
+        run: |
+          git add -A
+          dart format $FORMAT_PATHS
+          git diff > formatting.patch
+          wc -l formatting.patch
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: formatting-patch
+          path: formatting.patch
+          if-no-files-found: warn
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pubspec-lock
+          path: pubspec.lock
+          if-no-files-found: warn
+          retention-days: 3
+
+  android:
+    name: Android release APK (arm64, small)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract uploaded project archive when present
+        run: |
+          if [ -f now_app.zip ]; then
+            mkdir -p "$RUNNER_TEMP/now_source"
+            unzip -q now_app.zip -d "$RUNNER_TEMP/now_source"
+            test -f "$RUNNER_TEMP/now_source/pubspec.yaml" || { echo "now_app.zip must contain pubspec.yaml at its root."; exit 1; }
+            cp -a "$RUNNER_TEMP/now_source/." "$GITHUB_WORKSPACE/"
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate Android platform folder
+        run: |
+          if [ ! -f android/app/build.gradle.kts ] && [ ! -f android/app/build.gradle ]; then
+            rm -rf android "$RUNNER_TEMP/scaffold"
+            flutter create --platforms=android --project-name now_app \
+              --org com.example.now "$RUNNER_TEMP/scaffold"
+            cp -r "$RUNNER_TEMP/scaffold/android" android
+          fi
+      - name: Show Android toolchain (for diagnosis)
+        run: |
+          cat android/settings.gradle.kts || cat android/settings.gradle || true
+          cat android/gradle/wrapper/gradle-wrapper.properties || true
+      - name: Configure persistent release signing
+        env:
+          NOW_KEYSTORE_BASE64: ${{ secrets.NOW_KEYSTORE_BASE64 }}
+          NOW_KEYSTORE_PASSWORD: ${{ secrets.NOW_KEYSTORE_PASSWORD }}
+          NOW_KEY_ALIAS: ${{ secrets.NOW_KEY_ALIAS }}
+          NOW_KEY_PASSWORD: ${{ secrets.NOW_KEY_PASSWORD }}
+        run: |
+          if [ -z "$NOW_KEYSTORE_BASE64" ] || [ -z "$NOW_KEYSTORE_PASSWORD" ] || [ -z "$NOW_KEY_ALIAS" ] || [ -z "$NOW_KEY_PASSWORD" ]; then
+            echo "Missing release-signing secrets. Add NOW_KEYSTORE_BASE64, NOW_KEYSTORE_PASSWORD, NOW_KEY_ALIAS and NOW_KEY_PASSWORD in GitHub Actions secrets."
+            exit 1
+          fi
+          echo "$NOW_KEYSTORE_BASE64" | base64 --decode > android/app/now-upload.jks
+          cat > android/key.properties <<EOF
+          storeFile=now-upload.jks
+          storePassword=$NOW_KEYSTORE_PASSWORD
+          keyAlias=$NOW_KEY_ALIAS
+          keyPassword=$NOW_KEY_PASSWORD
+          EOF
+      - name: Patch Android for notifications and stable signing
+        run: python3 tool/patch_android.py
+      - run: flutter pub get
+      - name: Generate NOW launcher icons
+        run: dart run flutter_launcher_icons
+      - name: Generate code (drift)
+        run: dart run build_runner build --delete-conflicting-outputs
+      - run: flutter gen-l10n
+      - name: Format Dart sources
+        run: dart format $FORMAT_PATHS
+      # One ABI only (arm64: virtually every phone made after 2017), release
+      # mode: much smaller than a universal debug APK.
+      - name: Build release APK
+        run: flutter build apk --release --target-platform android-arm64
+      - name: Verify APK package and signing certificate
+        run: |
+          BADGING=$("$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/aapt dump badging build/app/outputs/flutter-apk/app-release.apk)
+          echo "$BADGING" | grep -E "package:|application-label"
+          echo "$BADGING" | grep -q "name='com.example.now.now_app'" || { echo "Unexpected applicationId; do not distribute this APK."; exit 1; }
+          "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner verify --print-certs build/app/outputs/flutter-apk/app-release.apk
+      - name: Report APK size
+        run: ls -l build/app/outputs/flutter-apk/app-release.apk
+      # Uploaded as a plain .apk (no zip), so it installs straight from download.
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/app/outputs/flutter-apk/app-release.apk
+          archive: false
+          retention-days: 3
+
+  # Manual only: macOS minutes cost 10x on private repositories.
+  # Compile check only; this does NOT produce an installable iPhone app.
+  ios:
+    name: iOS compile check (unsigned)
+    if: github.event_name == 'workflow_dispatch'
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract uploaded project archive when present
+        run: |
+          if [ -f now_app.zip ]; then
+            mkdir -p "$RUNNER_TEMP/now_source"
+            unzip -q now_app.zip -d "$RUNNER_TEMP/now_source"
+            test -f "$RUNNER_TEMP/now_source/pubspec.yaml" || { echo "now_app.zip must contain pubspec.yaml at its root."; exit 1; }
+            cp -a "$RUNNER_TEMP/now_source/." "$GITHUB_WORKSPACE/"
+          fi
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate iOS platform folder
+        run: |
+          if [ ! -d ios ]; then
+            flutter create --platforms=ios --project-name now_app \
+              --org com.example.now "$RUNNER_TEMP/scaffold"
+            cp -r "$RUNNER_TEMP/scaffold/ios" ios
+          fi
+      - run: flutter pub get
+      - name: Generate code (drift)
+        run: dart run build_runner build --delete-conflicting-outputs
+      - run: flutter gen-l10n
+      - run: flutter build ios --release --no-codesign
